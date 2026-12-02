@@ -2,13 +2,14 @@
 ---
 --- An animated on-screen HUD for AeroSpace workspace switches.
 ---
---- Wire it to AeroSpace with `exec-on-workspace-change` (see examples/aerospace.toml).
+--- It follows workspace switches with `aerospace subscribe` (AeroSpace 0.21+). With
+--- older versions, wire it to `exec-on-workspace-change` (see examples/aerospace.toml).
 
 local obj = {}
 obj.__index = obj
 
 obj.name = "AeroHUD"
-obj.version = "0.2.3"
+obj.version = "0.3.0"
 obj.author = "Maverick Chow"
 obj.homepage = "https://github.com/Maverick-Chow/AeroHUD"
 obj.license = "MIT - https://opensource.org/licenses/MIT"
@@ -23,14 +24,14 @@ obj.aerospacePath = hs.fs.attributes("/opt/homebrew/bin/aerospace") and "/opt/ho
 
 local defaults = {
   position = "bottom",   -- "bottom" | "center" | "top"
-  duration = 0.8,        -- seconds the HUD stays fully visible
+  duration = 0,          -- extra seconds the HUD stays up once its animations end and the peek key is up
   showAppIcons = true,
   theme = "auto",        -- "auto" | "dark" | "light"
   screens = "all",       -- "all" | "focused": every monitor, or only the focused workspace's
   width = 240,           -- minimum; grows to fit one tile per workspace
   height = 120,
   peekKey = nil,         -- hold this modifier to show the HUD: "alt" | "ctrl" | "cmd" | "shift" | "fn"
-  peekDelay = 0.3,       -- seconds the key must be held alone before the HUD appears
+  peekDelay = 0.3,       -- seconds the key must be held alone before the HUD appears (0 = at once)
 }
 
 -- Sizes in hud.css, used to lay out the monitor groups and size the window.
@@ -47,7 +48,10 @@ local MARGIN_W, MARGIN_H = 66, 37 -- room around the HUD for its animations
 
 local SEP = "@@AEROSPACE_HUD@@"
 
-local MOVE_TIME = 0.7    -- extra seconds the HUD stays up for a move animation
+local KEY_POLL = 0.25    -- seconds between checks that a held peek key is still down
+local SAFETY_TIME = 4    -- the page fades itself out; hide it anyway this long after the key is up
+local TWIN_TIME = 3      -- seconds apart a switch can arrive by both the subscription and show()
+local SUBSCRIBE_ARGS = { "subscribe", "focused-workspace-changed", "--no-send-initial" }
 
 -- Quote a string for /bin/sh.
 local function q(s)
@@ -94,6 +98,16 @@ function obj:_frame(screen, w, h)
   return { x = x, y = y, w = w, h = h }
 end
 
+-- A string that changes whenever a monitor is added, removed or rearranged.
+local function screensKey()
+  local t = {}
+  for _, s in ipairs(hs.screen.allScreens()) do
+    local f = s:fullFrame()
+    t[#t + 1] = string.format("%s|%s|%g,%g,%g,%g", s:id(), s:name(), f.x, f.y, f.w, f.h)
+  end
+  return table.concat(t, ";")
+end
+
 --- AeroHUD:start()
 --- Method
 --- Create the (hidden) HUD webviews, one per screen. Returns the Spoon for chaining.
@@ -107,8 +121,10 @@ function obj:start()
 
   -- Rebuild the webviews when monitors are added, removed or rearranged, and
   -- refill the caches once AeroSpace has caught up with the change too.
+  -- macOS sometimes sends bursts of these with nothing changed: ignore those,
+  -- or the HUD would be torn down while it is on screen.
   self.screenWatcher = hs.screen.watcher.new(function()
-    if not self.webviews then return end
+    if not self.webviews or screensKey() == self.screensKey then return end
     self:_buildWebviews()
     self.layout = nil
     if self.screenTimer then self.screenTimer:stop() end
@@ -118,8 +134,8 @@ function obj:start()
     end)
   end):start()
 
-  self.hideTimer = nil
   if self.opts.peekKey then self:_startPeek() end
+  self:_subscribe()
   warm()
   return self
 end
@@ -128,8 +144,13 @@ end
 function obj:_buildWebviews()
   for _, v in ipairs(self.webviews or {}) do v.webview:delete() end
   self.webviews = {}
+  self.screensKey = screensKey()
   for _, screen in ipairs(hs.screen.allScreens()) do
-    local wv = hs.webview.new(self:_frame(screen, 0, 0))
+    -- icons: the bundle ids whose icon the page has been sent.
+    local v = { screen = screen, screenId = screen:id(), icons = {} }
+    v.usercontent = hs.webview.usercontent.new("aerohud")
+    v.usercontent:setCallback(function(message) self:_onMessage(v, type(message) == "table" and message.body) end)
+    local wv = hs.webview.new(self:_frame(screen, 0, 0), {}, v.usercontent)
     wv:windowStyle({ "borderless", "nonactivating" })
     wv:transparent(true)
     wv:level(hs.drawing.windowLevels.overlay)
@@ -137,20 +158,50 @@ function obj:_buildWebviews()
     wv:allowTextEntry(false)
     wv:shadow(false)
     wv:url("file://" .. self.spoonPath .. "hud.html")
-    self.webviews[#self.webviews + 1] = { screen = screen, screenId = screen:id(), webview = wv }
+    v.webview = wv
+    self.webviews[#self.webviews + 1] = v
   end
+end
+
+-- A message from a webview's page.
+function obj:_onMessage(v, message)
+  if type(message) ~= "table" then return end
+  if message.event == "ready" then
+    v.icons = {} -- a new page: it has no icons yet
+  elseif message.event == "faded" and message.token == self.token then
+    -- Hide the window once its page has faded out, so it never blocks clicks.
+    v.webview:hide()
+    if not self:_anyVisible() then self:_stopTimer("safetyTimer") end
+  end
+end
+
+function obj:_anyVisible()
+  for _, v in ipairs(self.webviews or {}) do
+    if v.webview:isVisible() then return true end
+  end
+  return false
+end
+
+function obj:_stopTimer(name)
+  if self[name] then self[name]:stop() end
+  self[name] = nil
 end
 
 --- AeroHUD:stop()
 --- Method
 --- Destroy the HUD.
 function obj:stop()
-  if self.hideTimer then self.hideTimer:stop() end
-  if self.peekTimer then self.peekTimer:stop() end
+  for _, name in ipairs({ "safetyTimer", "keyPoll", "peekTimer", "screenTimer", "subscribeTimer" }) do
+    self:_stopTimer(name)
+  end
   if self.peekTap then self.peekTap:stop() end
-  if self.screenTimer then self.screenTimer:stop() end
   if self.screenWatcher then self.screenWatcher:stop() end
-  self.peekTap, self.peeking, self.screenWatcher, self.screenTimer = nil, false, nil, nil
+  -- Clear it first so its exit callback doesn't resubscribe.
+  local subscription = self.subscription
+  self.subscription = nil
+  if subscription then subscription:terminate() end
+  self.peekTap, self.screenWatcher, self.peekArm = nil, nil, nil
+  self.keyHeld, self.pinned, self.holding = false, false, false
   for _, v in ipairs(self.webviews or {}) do v.webview:delete() end
   self.webviews = nil
   return self
@@ -223,14 +274,23 @@ function obj:_parseState(stdout)
   return state
 end
 
--- A string that changes whenever anything the HUD draws does.
+-- A string that changes whenever anything the HUD draws does. AeroSpace
+-- lists windows in a different order after a switch, so only the order
+-- within each workspace counts.
 local function layoutKey(state)
   local t = {}
   for _, m in ipairs(state.monitors) do t[#t + 1] = "m|" .. m.id .. "|" .. m.name .. "|" .. tostring(m.screenIndex) end
   for _, name in ipairs(state.names) do
     t[#t + 1] = "s|" .. name .. "|" .. tostring(state.wsMonitor[name]) .. "|" .. tostring(state.visible[name])
   end
-  for _, w in ipairs(state.windows) do t[#t + 1] = "w|" .. w.id .. "|" .. w.workspace .. "|" .. w.bundle end
+  local windows = {}
+  for _, w in ipairs(state.windows) do
+    windows[w.workspace] = (windows[w.workspace] or "w|" .. w.workspace) .. "|" .. w.id .. ":" .. w.bundle
+  end
+  local list = {}
+  for _, line in pairs(windows) do list[#list + 1] = line end
+  table.sort(list)
+  for _, line in ipairs(list) do t[#t + 1] = line end
   return table.concat(t, "\n")
 end
 
@@ -376,17 +436,16 @@ end
 function obj:_workspaceData(ws, state)
   if ws then state = switchedTo(state, ws) end
 
-  -- Unique apps per workspace, in window order.
-  local appsByWs, seen, icons = {}, {}, {}
+  -- Unique apps per workspace, in window order. Encode their icons now, so
+  -- they are ready to send (see _newIcons).
+  local appsByWs, seen = {}, {}
   for _, w in ipairs(state.windows) do
     appsByWs[w.workspace] = appsByWs[w.workspace] or {}
     seen[w.workspace] = seen[w.workspace] or {}
     if w.bundle ~= "" and not seen[w.workspace][w.bundle] then
       seen[w.workspace][w.bundle] = true
       table.insert(appsByWs[w.workspace], { bundle = w.bundle, name = w.name })
-      if self.opts.showAppIcons and icons[w.bundle] == nil then
-        icons[w.bundle] = self:_icon(w.bundle) or false
-      end
+      if self.opts.showAppIcons then self:_icon(w.bundle) end
     end
   end
 
@@ -409,7 +468,7 @@ function obj:_workspaceData(ws, state)
   end
 
   local width, height = arrange(groups)
-  return { workspace = ws, workspaces = workspaces, monitors = groups, width = width, height = height, icons = icons }
+  return { workspace = ws, workspaces = workspaces, monitors = groups, width = width, height = height }
 end
 
 -- The hs.screen id of the monitor showing data's highlighted workspace.
@@ -423,25 +482,30 @@ local function focusedScreen(data)
   end
 end
 
--- Show the webviews and hand the data to window.hud[method] in the page.
-function obj:_present(method, data, extraTime)
+-- Show the webviews and hand the data to window.hud[method] in the page. The
+-- page stays up while the peek key is held and its animations play, then
+-- fades out and tells _onMessage to hide the window.
+function obj:_present(method, data)
+  self:_checkTap()
+  self.token = (self.token or 0) + 1
+  data.token = self.token
   data.theme = self.opts.theme
   data.duration = self.opts.duration
-  data.hold = self.peeking or false
+  data.hold = self:_held()
   self:_render(method, data, true)
-
-  if method ~= "show" then self.lastMove = hs.timer.secondsSinceEpoch() end
-
-  -- Hide the window after the exit animation so it never blocks clicks. While
-  -- the peek key is held it stays up until the key is released.
-  if self.hideTimer then self.hideTimer:stop() end
-  self.hideTimer = nil
-  if not self.peeking then self:_hideAfter(self.opts.duration + 0.6 + (extraTime or 0)) end
+  self.holding = data.hold
+  if data.hold then
+    self:_stopTimer("safetyTimer")
+    self:_pollKey()
+  else
+    self:_armSafety()
+  end
 end
 
 -- Size every webview for data and call window.hud[method](data) in it. With
 -- show set, also bring the HUD on screen: on every monitor, or with
 -- screens = "focused" only on the one showing the highlighted workspace.
+-- Without, only the webviews already on screen are updated.
 function obj:_render(method, data, show)
   data.showAppIcons = self.opts.showAppIcons
   local w, h = 0, 0
@@ -452,26 +516,109 @@ function obj:_render(method, data, show)
     and (focusedScreen(data.after or data) or hs.screen.mainScreen():id())
   local js = "window.hud && window.hud." .. method .. "(" .. hs.json.encode(data) .. ")"
   for _, v in ipairs(self.webviews) do
-    v.webview:frame(self:_frame(v.screen, w, h))
+    local visible = v.webview:isVisible()
     if only and v.screenId ~= only then
-      v.webview:hide()
-    elseif show then
-      v.webview:show()
+      if visible then self:_hide(v) end
+    elseif show or visible then
+      v.webview:frame(self:_frame(v.screen, w, h))
+      if show then v.webview:show() end
+      local icons = self:_newIcons(v, data)
+      v.webview:evaluateJavaScript(
+        (icons and "window.hud && window.hud.addIcons(" .. hs.json.encode(icons) .. "); " or "") .. js)
     end
-    v.webview:evaluateJavaScript(js)
   end
 end
 
-function obj:_hideAfter(seconds)
-  if self.hideTimer then self.hideTimer:stop() end
-  self.hideTimer = hs.timer.doAfter(seconds, function()
-    for _, v in ipairs(self.webviews or {}) do v.webview:hide() end
+-- The icons of data's apps that v's page hasn't been sent yet, by bundle id,
+-- or nil. Pages keep them, so each one is sent once.
+function obj:_newIcons(v, data)
+  if not self.opts.showAppIcons then return nil end
+  local new
+  for _, d in ipairs(data.after and { data.before, data.after } or { data }) do
+    for _, ws in ipairs(d.workspaces) do
+      for _, app in ipairs(ws.apps) do
+        if not v.icons[app.bundle] then
+          v.icons[app.bundle] = true
+          local icon = self:_icon(app.bundle)
+          if icon then
+            new = new or {}
+            new[app.bundle] = icon
+          end
+        end
+      end
+    end
+  end
+  return new
+end
+
+-- Hide a webview at once, and reset its page so the next show starts afresh.
+function obj:_hide(v)
+  v.webview:hide()
+  v.webview:evaluateJavaScript("window.hud && window.hud.reset()")
+end
+
+-- The page hides itself once it has faded out (see _onMessage). In case that
+-- message never comes, hide the webviews anyway a while after the key is up.
+function obj:_armSafety()
+  self:_stopTimer("safetyTimer")
+  self.safetyTimer = hs.timer.doAfter(self.opts.duration + SAFETY_TIME, function()
+    self.safetyTimer = nil
+    for _, v in ipairs(self.webviews or {}) do
+      if v.webview:isVisible() then self:_hide(v) end
+    end
+  end)
+end
+
+-- Whether the HUD stays up: the peek key is down, or peek() pinned it.
+function obj:_held()
+  return self.keyHeld or self.pinned or false
+end
+
+-- Let a HUD held up by the key fade out once its animations have played.
+function obj:_release()
+  self:_cancelPeekTimer()
+  if self:_held() or not self.holding then return end
+  self.holding = false
+  for _, v in ipairs(self.webviews or {}) do
+    if v.webview:isVisible() then v.webview:evaluateJavaScript("window.hud && window.hud.release()") end
+  end
+  self:_armSafety()
+end
+
+-- The peek key went up, or turned out to be up.
+function obj:_keyUp()
+  self.keyHeld = false
+  self:_release()
+end
+
+-- macOS disables an event tap whose callback is too slow, and it misses key
+-- events until turned back on: do that, and catch up with the key.
+function obj:_checkTap()
+  if not self.peekTap or self.peekTap:isEnabled() then return end
+  self.peekTap:start()
+  if hs.eventtap.checkKeyboardModifiers()[self.opts.peekKey] then
+    self.keyHeld = true
+  elseif self.keyHeld then
+    self:_keyUp()
+  end
+end
+
+-- The eventtap owns the key state, but can miss the release. While the key
+-- holds the HUD up, check that it really is down.
+function obj:_pollKey()
+  if self.keyPoll or not self.keyHeld then return end
+  self.keyPoll = hs.timer.doEvery(KEY_POLL, function()
+    self:_checkTap()
+    if self.keyHeld and not hs.eventtap.checkKeyboardModifiers()[self.opts.peekKey] then self:_keyUp() end
+    if not self.keyHeld or not self:_anyVisible() then self:_stopTimer("keyPoll") end
   end)
 end
 
 -- Holding the peek key on its own shows the HUD until it is released. Any
 -- other key or click while it is held cancels the peek, so shortcuts that use
--- the same modifier (alt-1, option-e, ...) don't flash the HUD.
+-- the same modifier (alt-1, option-e, ...) don't flash the HUD. A switch or
+-- move made while the key is down (alt-1 with Option held) also keeps the HUD
+-- up until the key is released.
 local function onlyFlag(flags, key)
   if not flags[key] then return false end
   for k, v in pairs(flags) do
@@ -488,11 +635,15 @@ function obj:_startPeek()
   }, function(e)
     if e:getType() == types.flagsChanged then
       local flags = e:getFlags()
+      if flags[key] then
+        self.keyHeld = true
+      elseif self.keyHeld then
+        self:_keyUp()
+      end
       if onlyFlag(flags, key) then
-        if not self.peeking and not self.peekArm then self:_armPeek(self.opts.peekDelay) end
+        if not self.holding and not self.peekArm then self:_armPeek(self.opts.peekDelay) end
       else
         self:_cancelPeekTimer()
-        if self.peeking and not flags[key] then self:unpeek() end
       end
     else
       self:_cancelPeekTimer()
@@ -514,7 +665,16 @@ function obj:_armPeek(delay)
   local arm = { seq = self:_nextSeq() }
   self.peekArm = arm
   self:_query("peek", function(state)
-    if self.peekArm ~= arm or not state.focusedWs then return end
+    if not state.focusedWs then return end
+    if arm.drawn then
+      -- Drawn from the last known layout: correct it in place if it changed,
+      -- unless a newer switch or move owns the HUD.
+      if self.seq ~= arm.seq
+        or state.focusedWs .. "\n" .. layoutKey(switchedTo(state, state.focusedWs)) == arm.drawn then return end
+      self:_render("refresh", self:_workspaceData(self:_setFocus(state.focusedWs, arm.seq), state))
+      return
+    end
+    if self.peekArm ~= arm then return end
     arm.result = state
     self:_firePeek(arm)
   end)
@@ -526,12 +686,19 @@ function obj:_armPeek(delay)
   end)
 end
 
+-- Show the peek once it is due: right away from the last known layout if
+-- there is one (the query corrects it), otherwise once the query is back.
 function obj:_firePeek(arm)
-  if not (arm.due and arm.result) then return end
+  if not arm.due then return end
+  local state, ws = arm.result, arm.result and arm.result.focusedWs
+  if not state then
+    ws = self.focus and self.focus.ws or (self.layout and self.layout.focusedWs)
+    if not (ws and self.layout and self.layout.wsMonitor[ws]) then return end
+    state = switchedTo(self.layout, ws)
+    arm.drawn = ws .. "\n" .. layoutKey(state)
+  end
   self.peekArm = nil
-  self.peeking, self.peekSwitched = true, false
-  local state = arm.result
-  local data = self:_workspaceData(self:_setFocus(state.focusedWs, arm.seq), state)
+  local data = self:_workspaceData(self:_setFocus(ws, arm.seq), state)
   data.quick = true
   self:_present("show", data)
 end
@@ -540,44 +707,54 @@ end
 --- Method
 --- Show the HUD for the focused workspace and keep it up until `unpeek()`.
 function obj:peek()
+  self.pinned = true
   self:_cancelPeekTimer()
   self:_armPeek(0)
 end
 
 --- AeroHUD:unpeek()
 --- Method
---- Hide the HUD shown by `peek()`.
+--- Let the HUD shown by `peek()` fade out.
 function obj:unpeek()
-  self:_cancelPeekTimer()
-  if not self.peeking then return end
-  -- After a switch the HUD lingers as usual; a plain peek goes away at once.
-  local linger = self.peekSwitched and self.opts.duration or 0
-  self.peeking, self.peekSwitched = false, false
-  if not self.webviews then return end
-  for _, v in ipairs(self.webviews) do
-    v.webview:evaluateJavaScript("window.hud && window.hud.release(" .. linger * 1000 .. ")")
-  end
-  -- A move animation still in flight finishes and fades out on its own.
-  local moving = self.lastMove and hs.timer.secondsSinceEpoch() - self.lastMove < MOVE_TIME
-  self:_hideAfter((moving and self.opts.duration + MOVE_TIME or linger) + 0.6)
-end
-
--- A switch or move made while the peek key is still down (alt-1 with Option
--- held) keeps the HUD up until the key is released.
-function obj:_holdIfKeyDown()
-  local key = self.opts.peekKey
-  if key and self.peekTap and hs.eventtap.checkKeyboardModifiers()[key] then
-    self:_cancelPeekTimer()
-    self.peeking, self.peekSwitched = true, true
-  end
+  self.pinned = false
+  self:_release()
 end
 
 --- AeroHUD:show(workspace, previous)
 --- Method
---- Show the HUD for a workspace switch. Called from AeroSpace's callback.
+--- Show the HUD for a switch from workspace `previous` to `workspace`. AeroHUD
+--- hears of switches itself through `aerospace subscribe`; with AeroSpace older
+--- than 0.21, call this from `exec-on-workspace-change`. A switch reported both
+--- ways is shown once.
 function obj:show(ws, prev)
+  self:_switched(ws, prev, "show")
+end
+
+-- A switch from prev to ws, reported by source: "subscribe" or "show". Users
+-- may still have the exec-on-workspace-change hook calling show(), so the
+-- same switch can arrive from both, in either order: show it once. Each
+-- report cancels out one matching report from the other source.
+function obj:_switched(ws, prev, source)
+  ws = tostring(ws)
+  prev = prev and prev ~= "" and tostring(prev) or nil
+  local now = hs.timer.secondsSinceEpoch()
+  local recent, twin = {}, false
+  for _, s in ipairs(self.recentSwitches or {}) do
+    if now - s.time < TWIN_TIME then
+      if not twin and s.source ~= source and s.ws == ws and (s.prev == prev or not s.prev or not prev) then
+        twin = true
+      else
+        recent[#recent + 1] = s
+      end
+    end
+  end
+  if not twin then recent[#recent + 1] = { ws = ws, prev = prev, source = source, time = now } end
+  self.recentSwitches = recent
+  if not twin then self:_showSwitch(ws, prev) end
+end
+
+function obj:_showSwitch(ws, prev)
   if not self.webviews then self:start() end
-  self:_holdIfKeyDown()
   local seq = self:_nextSeq()
   self:_setFocus(ws, seq)
   -- Switching workspaces doesn't move windows, so draw the last known layout
@@ -586,7 +763,9 @@ function obj:show(ws, prev)
   local cached = self.layout and self.layout.wsMonitor[ws] and switchedTo(self.layout, ws)
   if cached then
     self:_remember(cached)
-    self:_present("show", self:_workspaceData(ws, cached))
+    local data = self:_workspaceData(ws, cached)
+    data.previous = prev
+    self:_present("show", data)
   end
   self:_query("show", function(state)
     if cached and state.key == cached.key then return end
@@ -595,9 +774,64 @@ function obj:show(ws, prev)
     if cached then
       self:_render("refresh", data)
     else
+      data.previous = prev
       self:_present("show", data)
     end
   end)
+end
+
+-- Follow workspace switches with `aerospace subscribe` (AeroSpace 0.21+): one
+-- long-running process that prints a JSON line per switch. Much quicker than
+-- exec-on-workspace-change, which starts a shell and the hs CLI every time.
+function obj:_subscribe()
+  local buffer, started, heard = "", hs.timer.secondsSinceEpoch(), false
+  local task
+  task = hs.task.new(self.aerospacePath, function()
+    if self.subscription ~= task then return end -- stopped
+    self.subscription = nil
+    local lasted = hs.timer.secondsSinceEpoch() - started
+    if heard or lasted > 10 then self.subscribeDelay = nil end
+    self:_resubscribe(not heard and lasted < 2)
+  end, function(_, stdout)
+    buffer = buffer .. (stdout or "")
+    for line in buffer:gmatch("([^\n]*)\n") do
+      local ok, event = pcall(hs.json.decode, line)
+      if ok and type(event) == "table" and event.workspace then
+        heard = true
+        self:_switched(event.workspace, event.prevWorkspace, "subscribe")
+      end
+    end
+    buffer = buffer:match("[^\n]*$")
+    return true
+  end, SUBSCRIBE_ARGS)
+  if task and task:start() then self.subscription = task end
+end
+
+-- The subscription ended: AeroSpace quit or restarted, or isn't running yet.
+-- Try again, less and less often. If it failed at once, it may be an
+-- AeroSpace too old to subscribe to: then leave switches to show().
+function obj:_resubscribe(failedAtOnce)
+  if not self.webviews then return end
+  local function retry()
+    self.subscribeDelay = math.min((self.subscribeDelay or 0.5) * 2, 30)
+    self.subscribeTimer = hs.timer.doAfter(self.subscribeDelay, function()
+      self.subscribeTimer = nil
+      if self.webviews and not self.subscription then self:_subscribe() end
+    end)
+  end
+  if not failedAtOnce then return retry() end
+  self.versionTask = hs.task.new(self.aerospacePath, function(_, stdout)
+    self.versionTask = nil
+    if not self.webviews then return end
+    local major, minor = (stdout or ""):match("client version: (%d+)%.(%d+)")
+    if major and tonumber(major) == 0 and tonumber(minor) < 21 then
+      print("AeroHUD: AeroSpace " .. major .. "." .. minor .. " can't be subscribed to (needs 0.21+);"
+        .. " call spoon.AeroHUD:show() from exec-on-workspace-change")
+      return
+    end
+    retry()
+  end, { "--version" })
+  self.versionTask:start()
 end
 
 --- AeroHUD:moveWindow(workspace)
@@ -607,7 +841,6 @@ end
 --- since AeroSpace has no callback for window moves.
 function obj:moveWindow(target)
   if not self.webviews then self:start() end
-  self:_holdIfKeyDown()
   target = tostring(target)
   local seq = self:_nextSeq()
   -- Each move gets its own slot so a quick workspace switch can't cancel it.
@@ -645,7 +878,7 @@ function obj:moveWindow(target)
         after = self:_workspaceData(current, afterState),
         moved = { bundle = focused.bundle, from = focused.workspace, to = target },
       }
-      self:_present("move", data, MOVE_TIME)
+      self:_present("move", data)
     end, { "move-node-to-workspace", "--window-id", focused.id, target })
     self.moveTasks[seq]:start()
   end)
@@ -660,7 +893,6 @@ end
 --- (see docs/CONFIGURATION.md), since AeroSpace has no callback for it.
 function obj:moveWorkspace(args)
   if not self.webviews then self:start() end
-  self:_holdIfKeyDown()
   local argv, named = {}, nil
   for arg in tostring(args or "next"):gmatch("%S+") do argv[#argv + 1] = arg end
   for i, arg in ipairs(argv) do
@@ -687,7 +919,7 @@ function obj:moveWorkspace(args)
         after = self:_workspaceData(current, after),
         moved = { workspace = ws, from = from, to = to },
       }
-      self:_present("moveWorkspace", data, MOVE_TIME)
+      self:_present("moveWorkspace", data)
     end, command)
   end)
 end

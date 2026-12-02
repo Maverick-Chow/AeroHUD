@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Install AeroHUD: installs the Spoon into Hammerspoon, loads it from
-# ~/.hammerspoon/init.lua, and hooks it into AeroSpace's exec-on-workspace-change.
+# ~/.hammerspoon/init.lua, and routes AeroSpace's move key bindings through it.
+# AeroHUD follows workspace switches with `aerospace subscribe` (AeroSpace
+# 0.21+); with older versions it is hooked into exec-on-workspace-change.
 #
 # Safe to re-run: every step is skipped if it is already done, and re-running
 # the curl one-liner updates to the latest release. Files are backed up to
@@ -59,8 +61,27 @@ with_timeout() {
   return "$rc"
 }
 
-# Run Lua in Hammerspoon.
-hs_run() { with_timeout 5 "$HS_BIN" -t 3 -c "$1"; }
+# Run Lua in Hammerspoon. -a: fail quietly, rather than ask to launch it,
+# if Hammerspoon isn't running.
+hs_run() { with_timeout 5 "$HS_BIN" -a -t 3 -c "$1"; }
+
+# The AeroSpace version as major.minor, e.g. "0.21": the older of the CLI and
+# the running app, or empty if unknown.
+aerospace_version() {
+  local out
+  out="$(mktemp)"
+  with_timeout 5 /bin/sh -c '"$0" --version > "$1" 2>/dev/null' "$AEROSPACE_BIN" "$out" || true
+  sed -n 's/.* version: \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' "$out" | sort -t . -k 1,1n -k 2,2n | head -n 1
+  rm -f "$out"
+}
+
+# Whether major.minor version $1 is at least $2.
+version_at_least() {
+  [ -n "$1" ] && awk -v v="$1" -v min="$2" 'BEGIN {
+    split(v, a, "."); split(min, b, ".")
+    exit !(a[1] > b[1] || (a[1] == b[1] && a[2] >= b[2]))
+  }'
+}
 
 hs_running() { pgrep -xq Hammerspoon; }
 
@@ -102,7 +123,8 @@ check_dependencies() {
     [ -z "$AEROSPACE_BIN" ] && [ -x "$p" ] && AEROSPACE_BIN="$p"
   done
   if [ -n "$AEROSPACE_BIN" ]; then
-    ok "AeroSpace ($AEROSPACE_BIN)"
+    AEROSPACE_VERSION="$(aerospace_version)"
+    ok "AeroSpace ${AEROSPACE_VERSION:+$AEROSPACE_VERSION }($AEROSPACE_BIN)"
   else
     warn "AeroSpace is not installed:  brew install --cask nikitabobko/tap/aerospace"
     missing=1
@@ -180,7 +202,6 @@ configure_hammerspoon() {
 hs.loadSpoon("AeroHUD")
 spoon.AeroHUD:configure({
   position = "bottom", -- "bottom" | "center" | "top"
-  duration = 0.8,
   showAppIcons = true,
   theme = "auto",
 }):start()
@@ -251,7 +272,7 @@ configure_aerospace() {
   info "Config: $TOML"
 
   local hs_cmd status count
-  hs_cmd="$HS_BIN"' -c "spoon.AeroHUD:show(\"$AEROSPACE_FOCUSED_WORKSPACE\", \"$AEROSPACE_PREV_WORKSPACE\")"'
+  hs_cmd="$HS_BIN"' -a -c "spoon.AeroHUD:show(\"$AEROSPACE_FOCUSED_WORKSPACE\", \"$AEROSPACE_PREV_WORKSPACE\")"'
 
   # Keep the config as it was before this run, to roll back to if AeroSpace
   # rejects our changes.
@@ -259,7 +280,59 @@ configure_aerospace() {
   cp "$TOML" "$ROLLBACK"
   CHANGED=0
 
-  if grep -q 'AeroHUD:show' "$TOML"; then
+  if version_at_least "$AEROSPACE_VERSION" 0.21; then
+    # AeroHUD follows switches with `aerospace subscribe`, so it needs no
+    # callback. Take out the one an older install added, keeping anything
+    # else in the same hook (a SketchyBar trigger, say).
+    if ! grep -q 'AeroHUD:show' "$TOML"; then
+      ok "No exec-on-workspace-change callback needed (AeroHUD uses aerospace subscribe)"
+    else
+      set +e
+      perl -0777 -e '
+        my $s = do { local $/; <STDIN> };
+        my $str = qr/'"'"'[^'"'"'\n]*'"'"'|"(?:[^"\\\n]|\\.)*"/;
+        # The hs call an older install chained on, as the shell sees it.
+        my $hs = qr/(?:\S*\/)?hs(?:[ \t]+-[A-Za-z]+)*[ \t]+-c[ \t]+(?:"spoon\.AeroHUD:show\((?:[^"\\]|\\.)*\)"|\x27spoon\.AeroHUD:show\([^\x27]*\)\x27)(?:[ \t]*&(?!&))?/;
+        my $sep = qr/;|&&|\|\|/;
+        $s =~ /^[ \t]*exec-on-workspace-change\s*=\s*\[\s*((?:$str\s*,\s*)*)($str)\s*,?\s*\][ \t]*\n?/m or exit 3;
+        my ($from, $to, $start, $len, $last) = ($-[0], $+[0], $-[2], $+[2] - $-[2], $2);
+        my $q = substr($last, 0, 1);
+        my $body = substr($last, 1, -1);
+        if ($q eq "\"") {
+          exit 3 if $body =~ /\\[^\\"]/; # escapes we would not write back the same
+          $body =~ s/\\(.)/$1/g;
+        }
+        $body =~ s/$hs// or exit 3;
+        exit 3 if $body =~ /AeroHUD:show/;
+        $body =~ s/^\s*(?:$sep\s*)*//;
+        $body =~ s/(?:\s*$sep)*\s*$//;
+        $body =~ s/\s*$sep(?:\s*$sep)+\s*/; /g;
+        if ($body eq "") {
+          # Nothing else ran in it: remove the whole hook, and the comment and
+          # blank line an older install put around it.
+          my ($before, $after) = (substr($s, 0, $from), substr($s, $to));
+          $after =~ s/^\n// if $before =~ s/^# AeroHUD: show the HUD on every workspace switch\n\z//m;
+          print $before, $after;
+        } else {
+          if ($q eq "\"") { $body =~ s/\\/\\\\/g; $body =~ s/"/\\"/g; }
+          substr($s, $start, $len) = $q . $body . $q;
+          print $s;
+        }
+      ' < "$TOML" > "$TOML.tmp"
+      status=$?
+      set -e
+      if [ "$status" = 0 ]; then
+        backup "$TOML"
+        mv "$TOML.tmp" "$TOML"
+        CHANGED=1
+        ok "Removed the AeroHUD callback from exec-on-workspace-change (AeroHUD now uses aerospace subscribe)"
+      else
+        rm -f "$TOML.tmp"
+        warn "Couldn't safely remove the AeroHUD callback from exec-on-workspace-change. It is no longer needed;"
+        warn "AeroHUD ignores the duplicate, but you can take the spoon.AeroHUD:show(...) call out yourself."
+      fi
+    fi
+  elif grep -q 'AeroHUD:show' "$TOML"; then
     ok "AeroHUD callback already present"
   else
     backup "$TOML"
@@ -316,7 +389,7 @@ configure_aerospace() {
     count="$(perl -ne '$n++ if /$ENV{AEROHUD_MOVE_RE}/; END { print $n + 0 }' "$TOML")"
     if [ "$count" -gt 0 ]; then
       backup "$TOML"
-      perl -pi -e 's{$ENV{AEROHUD_MOVE_RE}}{$1 . qq{"exec-and-forget $ENV{AEROHUD_HS} -c \x27spoon.AeroHUD:moveWindow(\\"$3\\")\x27 || $ENV{AEROHUD_AEROSPACE} move-node-to-workspace $3"} . $4}e' "$TOML"
+      perl -pi -e 's{$ENV{AEROHUD_MOVE_RE}}{$1 . qq{"exec-and-forget $ENV{AEROHUD_HS} -a -c \x27spoon.AeroHUD:moveWindow(\\"$3\\")\x27 || $ENV{AEROHUD_AEROSPACE} move-node-to-workspace $3"} . $4}e' "$TOML"
       CHANGED=1
       ok "Routed $count move-node-to-workspace key bindings through AeroHUD"
     elif grep -q 'AeroHUD:moveWindow' "$TOML"; then
@@ -331,7 +404,7 @@ configure_aerospace() {
     count="$(perl -ne '$n++ if /$ENV{AEROHUD_MOVE_WS_RE}/; END { print $n + 0 }' "$TOML")"
     if [ "$count" -gt 0 ]; then
       backup "$TOML"
-      perl -pi -e 's{$ENV{AEROHUD_MOVE_WS_RE}}{my ($key, $args, $rest) = ($1, $3, $4); $args =~ s/^\s+//; $args =~ s/\s+/ /g; $key . qq{"exec-and-forget $ENV{AEROHUD_HS} -c \x27spoon.AeroHUD:moveWorkspace(\\"$args\\")\x27 || $ENV{AEROHUD_AEROSPACE} move-workspace-to-monitor $args"} . $rest}e' "$TOML"
+      perl -pi -e 's{$ENV{AEROHUD_MOVE_WS_RE}}{my ($key, $args, $rest) = ($1, $3, $4); $args =~ s/^\s+//; $args =~ s/\s+/ /g; $key . qq{"exec-and-forget $ENV{AEROHUD_HS} -a -c \x27spoon.AeroHUD:moveWorkspace(\\"$args\\")\x27 || $ENV{AEROHUD_AEROSPACE} move-workspace-to-monitor $args"} . $rest}e' "$TOML"
       CHANGED=1
       ok "Routed $count move-workspace-to-monitor key bindings through AeroHUD"
     elif grep -q 'AeroHUD:moveWorkspace' "$TOML"; then
@@ -339,6 +412,17 @@ configure_aerospace() {
     else
       info "No simple move-workspace-to-monitor bindings found; see docs/CONFIGURATION.md to animate workspace moves"
     fi
+  fi
+
+  # Older installs called hs without -a, which shows a "Hammerspoon is not
+  # running" dialog when it isn't. Add it to every AeroHUD command.
+  export AEROHUD_NO_A_RE='(\bhs)[ \t]+-c([ \t]+(?:\\?"|\x27)spoon\.AeroHUD:)'
+  count="$(perl -ne '$n++ if /$ENV{AEROHUD_NO_A_RE}/; END { print $n + 0 }' "$TOML")"
+  if [ "$count" -gt 0 ]; then
+    backup "$TOML"
+    perl -pi -e 's{$ENV{AEROHUD_NO_A_RE}}{$1 -a -c$2}g' "$TOML"
+    CHANGED=1
+    ok "Added hs -a to $count AeroHUD commands, so they fail quietly when Hammerspoon isn't running"
   fi
 
   [ "$RELOAD" = 1 ] || return 0

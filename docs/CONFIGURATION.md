@@ -7,7 +7,6 @@ Pass options to `configure` in `~/.hammerspoon/init.lua`, then reload Hammerspoo
 ```lua
 spoon.AeroHUD:configure({
   position = "bottom",
-  duration = 0.8,
   showAppIcons = true,
   theme = "auto",
   screens = "all",
@@ -18,7 +17,7 @@ spoon.AeroHUD:configure({
 | Option | Default | Values |
 |---|---|---|
 | `position` | `"bottom"` | `"bottom"`, `"center"`, `"top"` |
-| `duration` | `0.8` | seconds fully visible |
+| `duration` | `0` | extra seconds the HUD stays up once its animations have finished and the peek key is up |
 | `showAppIcons` | `true` | |
 | `theme` | `"auto"` | `"auto"`, `"dark"`, `"light"` |
 | `screens` | `"all"` | `"all"` (every monitor), `"focused"` (only the focused workspace's monitor) |
@@ -31,13 +30,19 @@ With more than one monitor, the HUD appears on every monitor (or only the focuse
 
 With a single monitor, the HUD is one bar with no label.
 
+## When the HUD shows and hides
+
+The HUD comes up on every workspace switch, however quick. It plays its animations (popping in, the highlight gliding to the new workspace, a window or workspace flying across) only once it is on screen, so you never miss them. It fades out as soon as they have finished and the peek key (see below) is up, whichever comes last. Set `duration` to keep it up a little longer after that.
+
+AeroHUD hears of workspace switches from `aerospace subscribe`, which needs AeroSpace 0.21 or later. With an older AeroSpace, call `spoon.AeroHUD:show()` from `exec-on-workspace-change` instead (see [`examples/aerospace.toml`](../examples/aerospace.toml)); the installer does this for you. If both are set up, each switch is still shown once.
+
 ## Peeking
 
-Set `peekKey` to show the HUD while you hold that modifier key on its own. It stays up while the key is down, updates as you switch workspaces, and fades out when you let go. A switch made while the key is held, even a quick alt-1 before the HUD has appeared, also keeps it up until you let go. Pressing any other key or clicking while holding it cancels the peek, so shortcuts that use the same modifier don't flash the HUD.
+Set `peekKey` to show the HUD while you hold that modifier key on its own. It stays up while the key is down, updates as you switch workspaces, and fades out when you let go. A switch or move made while the key is held, such as alt-1, also keeps it up until you let go; it then fades as soon as any animation still playing has finished. Pressing any other key or clicking while holding it cancels the peek, so shortcuts that use the same modifier don't flash the HUD.
 
 ## Animating window moves
 
-AeroSpace runs a callback when you switch workspaces, but not when you move a window. To animate moves, AeroHUD does the move itself: the installer changes simple bindings like
+AeroSpace tells AeroHUD when you switch workspaces, but not when you move a window. To animate moves, AeroHUD does the move itself: the installer changes simple bindings like
 
 ```toml
 alt-shift-1 = 'move-node-to-workspace 1'
@@ -46,14 +51,14 @@ alt-shift-1 = 'move-node-to-workspace 1'
 to
 
 ```toml
-alt-shift-1 = "exec-and-forget /opt/homebrew/bin/hs -c 'spoon.AeroHUD:moveWindow(\"1\")' || /opt/homebrew/bin/aerospace move-node-to-workspace 1"
+alt-shift-1 = "exec-and-forget /opt/homebrew/bin/hs -a -c 'spoon.AeroHUD:moveWindow(\"1\")' || /opt/homebrew/bin/aerospace move-node-to-workspace 1"
 ```
 
-AeroHUD moves the focused window and flies its icon to the new workspace on the HUD. If Hammerspoon isn't running, the `||` falls back to a plain move, so the binding always works. Bindings with extra flags, or `next`/`prev`, are left as they are.
+AeroHUD moves the focused window and flies its icon to the new workspace on the HUD. If Hammerspoon isn't running, `hs -a` fails quietly and the `||` falls back to a plain move, so the binding always works. Bindings with extra flags, or `next`/`prev`, are left as they are.
 
 ## Animating workspace moves
 
-AeroSpace doesn't run a callback when you move a workspace to another monitor either, so AeroHUD does that move too. The installer changes simple bindings like
+AeroSpace doesn't report moving a workspace to another monitor either, so AeroHUD does that move too. The installer changes simple bindings like
 
 ```toml
 alt-shift-tab = 'move-workspace-to-monitor --wrap-around next'
@@ -62,7 +67,7 @@ alt-shift-tab = 'move-workspace-to-monitor --wrap-around next'
 to
 
 ```toml
-alt-shift-tab = "exec-and-forget /opt/homebrew/bin/hs -c 'spoon.AeroHUD:moveWorkspace(\"--wrap-around next\")' || /opt/homebrew/bin/aerospace move-workspace-to-monitor --wrap-around next"
+alt-shift-tab = "exec-and-forget /opt/homebrew/bin/hs -a -c 'spoon.AeroHUD:moveWorkspace(\"--wrap-around next\")' || /opt/homebrew/bin/aerospace move-workspace-to-monitor --wrap-around next"
 ```
 
 `spoon.AeroHUD:moveWorkspace(args)` takes the same arguments as `aerospace move-workspace-to-monitor`, as one string: `"next"`, `"--wrap-around prev"`, `"left"`, `"--workspace 3 right"`, a monitor pattern, and so on. It moves the workspace and flies its tile, icons and all, from its old monitor's group to the new one. Without `--workspace`, the focused workspace moves, as in AeroSpace. Bindings whose arguments contain anything other than letters, digits, `-`, `_` and `.` (such as a regex monitor pattern) are left as they are.

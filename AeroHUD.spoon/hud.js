@@ -3,13 +3,23 @@
   const MAX_ICONS = 4; // a tile shows a 2x2 grid, the 4th slot becomes "+N" on overflow
   const FLIGHT_MS = 520;
   const FLIGHT_EASING = "cubic-bezier(0.45, 0, 0.2, 1)";
+  const icons = {};      // app icon data URLs by bundle id, each sent once by init.lua
+  let phase = "hidden";  // "hidden" | "waiting" (for the window to be painted) | "in" | "out" (fading)
+  let held = false;      // the peek key is down: stay up until release()
+  let busy = 0;          // a move animation is staged or in flight
+  let linger = 0;        // ms to stay up once nothing is animating and the key is up
+  let token = 0;         // of the last show/move, sent back to init.lua once faded out
+  let pending = null;    // a show waiting for the window to be painted (refresh can update it)
   let outTimer = null;
   let flightTimer = null;
   let flights = [];      // the running move animations, if any
   let generation = 0;    // bumped by every show/move so stale callbacks do nothing
   let lastActive = null; // where the highlight was, so the next one glides from there
-  let holding = false;   // the peek key is down: stay up until release()
-  let moving = false;    // a move animation hasn't finished yet
+
+  // Tell init.lua something through the webview's message port.
+  function post(message) {
+    try { webkit.messageHandlers.aerohud.postMessage(message); } catch (e) { /* no port */ }
+  }
 
   function restart(el, cls) {
     el.classList.remove(cls);
@@ -19,7 +29,7 @@
 
   function renderIcons(el, ws, data, animate) {
     const withIcons = data.showAppIcons
-      ? (ws.apps || []).filter(a => data.icons && data.icons[a.bundle])
+      ? (ws.apps || []).filter(a => icons[a.bundle])
       : [];
     if (withIcons.length === 0) {
       const empty = document.createElement("div");
@@ -32,7 +42,7 @@
     const shown = withIcons.slice(0, overflow ? MAX_ICONS - 1 : MAX_ICONS);
     shown.forEach((a, i) => {
       const img = document.createElement("img");
-      img.src = data.icons[a.bundle];
+      img.src = icons[a.bundle];
       img.title = a.name;
       img.dataset.bundle = a.bundle;
       if (animate) {
@@ -69,8 +79,14 @@
 
   // Draw a group per monitor where init.lua placed it, with its workspace tiles.
   // animateIcons: pop in the active tile's icons. landed: name of a tile to
-  // bounce. Returns the highlight element.
-  function renderTiles(data, animateIcons = true, landed = null) {
+  // bounce. glideFrom: name of the tile the highlight glides from, instead of
+  // where it last was. Returns the highlight element.
+  function renderTiles(data, animateIcons = true, landed = null, glideFrom = null) {
+    // A highlight still gliding carries on from where it is now.
+    const old = hud.querySelector(".tile-active");
+    const gliding = old && old.getAnimations().length > 0
+      ? { left: parseFloat(getComputedStyle(old).left), top: parseFloat(getComputedStyle(old).top) }
+      : null;
     hud.innerHTML = "";
     hud.style.width = data.width + "px";
     hud.style.height = data.height + "px";
@@ -97,7 +113,7 @@
     active.className = "tile-active";
     hud.appendChild(active);
 
-    let activeTile = null;
+    let activeTile = null, fromTile = null;
     data.workspaces.forEach(ws => {
       const row = rows[ws.monitor];
       if (!row) return;
@@ -119,12 +135,13 @@
 
       row.appendChild(tile);
       if (isActive) activeTile = tile;
+      if (ws.name === glideFrom) fromTile = tile;
     });
 
     if (!activeTile) { active.style.display = "none"; return active; }
     const pos = offsetIn(activeTile);
     // Start from the previous position so the highlight glides.
-    const from = lastActive ?? pos;
+    const from = fromTile ? offsetIn(fromTile) : gliding ?? lastActive ?? pos;
     active.style.height = activeTile.offsetHeight + "px";
     active.style.left = from.left + "px";
     active.style.top = from.top + "px";
@@ -139,20 +156,69 @@
     return hud.querySelector(`.tile[data-name="${CSS.escape(name)}"]`);
   }
 
-  function popIn(theme, quick = false) {
-    document.body.className = `theme-${theme}`;
+  function popIn(quick) {
     hud.classList.toggle("quick", quick);
     hud.classList.remove("out");
-    if (!hud.classList.contains("in")) restart(hud, "in");
+    if (phase !== "in") restart(hud, "in");
+    phase = "in";
   }
 
-  function scheduleOut(ms) {
+  // Run fn once the window is on screen and has been painted, so that no
+  // animation plays while the HUD can't be seen yet.
+  function whenPainted(fn) {
+    const paint = () => requestAnimationFrame(() => requestAnimationFrame(fn));
+    if (document.visibilityState === "visible") { paint(); return; }
+    document.addEventListener("visibilitychange", function wait() {
+      if (document.visibilityState !== "visible") return;
+      document.removeEventListener("visibilitychange", wait);
+      paint();
+    });
+  }
+
+  // Fade out once the key is up and nothing animates any more (pop-in,
+  // highlight glide, icons, flights, landing), after the optional linger.
+  function settle() {
     clearTimeout(outTimer);
-    if (holding) return;
+    if (phase !== "in" || held || busy) return;
+    const running = document.getAnimations().filter(a => a.playState === "running");
+    if (running.length) {
+      const gen = generation;
+      Promise.all(running.map(a => a.finished.catch(() => {}))).then(() => {
+        if (gen === generation) settle();
+      });
+      return;
+    }
     outTimer = setTimeout(() => {
+      phase = "out";
       hud.classList.remove("in");
       restart(hud, "out");
-    }, ms);
+    }, linger);
+  }
+
+  // Once faded out, init.lua hides the window so it never blocks clicks.
+  hud.addEventListener("animationend", e => {
+    if (e.target !== hud || e.animationName !== "fade-out" || phase !== "out") return;
+    phase = "hidden";
+    post({ event: "faded", token });
+  });
+
+  // Start a show or move: run start(fresh) with the HUD on screen. If it isn't
+  // up yet (fresh), pop it in first, once the window has been painted.
+  function begin(data, start) {
+    const gen = interrupt();
+    token = data.token;
+    held = !!data.hold;
+    linger = (data.duration || 0) * 1000;
+    document.body.className = `theme-${data.theme}`;
+    const go = () => {
+      const fresh = phase !== "in";
+      popIn(!!data.quick);
+      start(fresh);
+      settle();
+    };
+    if (phase === "in" || phase === "out") { go(); return; }
+    phase = "waiting";
+    whenPainted(() => { if (gen === generation) go(); });
   }
 
   function animate(el, keyframes) {
@@ -166,7 +232,7 @@
     const from = tileFor(moved.from);
     const to = tileFor(moved.to);
     const src = from && from.querySelector(`img[data-bundle="${CSS.escape(moved.bundle)}"]`);
-    const icon = data.icons && data.icons[moved.bundle];
+    const icon = icons[moved.bundle];
     if (!from || !to || !icon || !data.showAppIcons) { done(); return; }
 
     const start = (src || from.querySelector(".tile-icons")).getBoundingClientRect();
@@ -269,7 +335,9 @@
   // Stop any move animation in progress. Returns the new generation number.
   function interrupt() {
     clearTimeout(flightTimer);
-    moving = false;
+    clearTimeout(outTimer);
+    busy = 0;
+    pending = null;
     flights.forEach(anim => anim.cancel());
     flights = [];
     document.querySelectorAll(".flying, .flying-tile").forEach(el => el.remove());
@@ -278,33 +346,33 @@
 
   // Start a move animation: draw the old layout, then run animation(done)
   // once the HUD is up. done(land) runs land, unless a newer show/move took
-  // over, and fades out as usual.
+  // over, and lets the HUD fade out once the landing has played.
   function startMove(data, before, animation) {
-    const gen = interrupt();
-    holding = !!data.hold;
-    moving = true;
-    const wasVisible = hud.classList.contains("in");
-    renderTiles(before, false);
-    popIn(data.theme);
-    clearTimeout(outTimer);
-    // Let the HUD finish springing in before anything takes off.
-    flightTimer = setTimeout(() => {
-      animation((land = () => {}) => {
-        if (gen !== generation) return; // a newer show/move took over
-        moving = false;
-        land();
-        scheduleOut(data.duration * 1000);
-      });
-    }, wasVisible ? 0 : 260);
+    begin(data, fresh => {
+      const gen = generation;
+      busy++;
+      renderTiles(before, false);
+      // Let the HUD finish springing in before anything takes off.
+      flightTimer = setTimeout(() => {
+        animation((land = () => {}) => {
+          if (gen !== generation) return; // a newer show/move took over
+          land();
+          busy--;
+          settle();
+        });
+      }, fresh ? 260 : 0);
+    });
   }
 
   window.hud = {
+    // A workspace switch, or a peek (quick). The highlight glides from where
+    // it was, or from data.previous if the HUD is just coming up.
     show(data) {
-      interrupt();
-      holding = !!data.hold;
-      renderTiles(data, !data.quick);
-      popIn(data.theme, !!data.quick);
-      scheduleOut(data.duration * 1000);
+      begin(data, fresh => {
+        renderTiles(pending || data, !data.quick, null, fresh ? data.previous : null);
+        pending = null;
+      });
+      if (phase === "waiting") pending = data;
     },
 
     // A window moved: show the old layout, fly the icon, then show the new one.
@@ -326,14 +394,31 @@
 
     // Fresher data for the HUD already on screen: redraw without animating.
     refresh(data) {
-      if (moving) return;
-      renderTiles(data, false);
+      if (busy) return;
+      if (phase === "waiting" && pending) pending = { ...pending, ...data };
+      else if (phase === "in") renderTiles(data, false);
     },
 
-    // The peek key was released.
-    release(linger = 0) {
-      holding = false;
-      if (!moving) scheduleOut(linger);
+    // The peek key was released: fade out once nothing animates any more.
+    release() {
+      held = false;
+      settle();
+    },
+
+    // App icons the page hasn't been sent yet, by bundle id.
+    addIcons(more) {
+      Object.assign(icons, more);
+    },
+
+    // init.lua hid the window without a fade: start over on the next show.
+    reset() {
+      interrupt();
+      phase = "hidden";
+      held = false;
+      hud.classList.remove("in", "out");
     },
   };
+
+  // A new page has no icons yet: have init.lua send them again.
+  post({ event: "ready" });
 })();
