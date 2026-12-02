@@ -2,3 +2,8 @@
 exec-on-workspace-change = ['/bin/bash', '-c',
   '/opt/homebrew/bin/hs -c "spoon.AeroHUD:show(\"$AEROSPACE_FOCUSED_WORKSPACE\", \"$AEROSPACE_PREV_WORKSPACE\")"'
 ]
+
+# Optional: animate moving windows and workspaces. Use these in place of the
+# matching bindings in your [mode.main.binding] section (see docs/CONFIGURATION.md).
+# alt-shift-1 = "exec-and-forget /opt/homebrew/bin/hs -c 'spoon.AeroHUD:moveWindow(\"1\")' || /opt/homebrew/bin/aerospace move-node-to-workspace 1"
+# alt-shift-tab = "exec-and-forget /opt/homebrew/bin/hs -c 'spoon.AeroHUD:moveWorkspace(\"--wrap-around next\")' || /opt/homebrew/bin/aerospace move-workspace-to-monitor --wrap-around next"

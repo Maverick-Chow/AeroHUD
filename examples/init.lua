@@ -7,5 +7,6 @@ spoon.AeroHUD:configure({
   duration = 0.8,
   showAppIcons = true,
   theme = "auto",
+  screens = "all",     -- "all" | "focused": show on every monitor, or only the focused one
   peekKey = "alt",     -- hold Option to show the HUD; remove to turn off
 }):start()

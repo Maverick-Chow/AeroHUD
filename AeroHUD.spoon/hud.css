@@ -43,7 +43,18 @@ body {
   justify-content: center;
 }
 
+/* Holds one group per monitor, placed by init.lua to mirror the monitors. */
 .hud {
+  position: relative;
+  color: var(--fg);
+  opacity: 0;
+  transform: scale(0.92) translateY(10px);
+}
+
+/* One panel per monitor. Keep sizes in sync with GROUP_* and LABEL_* in init.lua. */
+.group {
+  position: absolute;
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -51,9 +62,21 @@ body {
   border-radius: 20px;
   background: var(--bg);
   border: 1px solid var(--border);
-  color: var(--fg);
-  opacity: 0;
-  transform: scale(0.92) translateY(10px);
+}
+
+/* The monitor name, shown with two or more monitors. */
+.group-label {
+  box-sizing: border-box;
+  max-width: 100%;
+  height: 14px;
+  padding: 0 4px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 14px;
+  opacity: 0.5;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .hud.in {
@@ -100,6 +123,21 @@ body {
 }
 
 .tile.active { opacity: 1; }
+
+/* The workspace on screen on another monitor gets a fainter ring. */
+.tile.visible { opacity: 0.8; }
+
+.tile.visible::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  border-radius: 13px;
+  box-shadow: inset 0 0 0 1px var(--accent);
+  opacity: 0.5;
+}
 
 .tile-icons {
   display: grid;
@@ -180,17 +218,15 @@ body {
 
 .tile.active .tile-label { color: var(--accent); }
 
+/* The focused workspace's highlight, which glides between tiles and groups. */
 .tile-active {
   position: absolute;
-  top: 0;
-  bottom: 0;
   width: 58px;
   border-radius: 13px;
   background: var(--border);
   box-shadow: inset 0 0 0 1.5px var(--accent);
-  transition: left 380ms var(--spring);
+  transition: left 380ms var(--spring), top 380ms var(--spring);
 }
-
 
 /* The icon in flight during a window move, and the tile it lands on. */
 .flying {
@@ -198,6 +234,21 @@ body {
   z-index: 10;
   pointer-events: none;
   filter: drop-shadow(0 4px 8px rgba(0, 0, 0, 0.35));
+}
+
+/* The workspace tile in flight to another monitor's group. */
+.flying-tile {
+  position: fixed;
+  z-index: 10;
+  opacity: 1;
+  pointer-events: none;
+  border-radius: 13px;
+  background: var(--bg);
+  box-shadow: inset 0 0 0 1px var(--border), 0 6px 16px rgba(0, 0, 0, 0.3);
+}
+
+.flying-tile.active {
+  box-shadow: inset 0 0 0 1.5px var(--accent), 0 6px 16px rgba(0, 0, 0, 0.3);
 }
 
 .tile.landed .tile-icons {

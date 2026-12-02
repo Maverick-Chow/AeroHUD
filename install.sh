@@ -23,8 +23,9 @@ Usage:
 Options:
   --copy        from a clone: copy the Spoon instead of symlinking it to the repo
   --no-reload   only edit files; don't restart Hammerspoon or reload AeroSpace
-  --no-bindings leave your move-node-to-workspace key bindings alone (no HUD
-                animation when moving windows)
+  --no-bindings leave your move-node-to-workspace and move-workspace-to-monitor
+                key bindings alone (no HUD animation when moving windows or
+                workspaces)
 
 Environment:
   AEROHUD_VERSION   release tag to install, e.g. v0.1.0 (default: latest)
@@ -321,7 +322,22 @@ configure_aerospace() {
     elif grep -q 'AeroHUD:moveWindow' "$TOML"; then
       ok "Move key bindings already use AeroHUD"
     else
-      info "No simple move-node-to-workspace bindings found; see docs/INSTALL.md to animate window moves"
+      info "No simple move-node-to-workspace bindings found; see docs/CONFIGURATION.md to animate window moves"
+    fi
+
+    # Same for moving a workspace to another monitor, e.g.
+    #   alt-shift-tab = 'move-workspace-to-monitor --wrap-around next'
+    export AEROHUD_MOVE_WS_RE='^([ \t]*[A-Za-z0-9-]+[ \t]*=[ \t]*)(['"'"'"])move-workspace-to-monitor((?:[ \t]+[A-Za-z0-9_.-]+)+)\2([ \t]*(?:#.*)?)$'
+    count="$(perl -ne '$n++ if /$ENV{AEROHUD_MOVE_WS_RE}/; END { print $n + 0 }' "$TOML")"
+    if [ "$count" -gt 0 ]; then
+      backup "$TOML"
+      perl -pi -e 's{$ENV{AEROHUD_MOVE_WS_RE}}{my ($key, $args, $rest) = ($1, $3, $4); $args =~ s/^\s+//; $args =~ s/\s+/ /g; $key . qq{"exec-and-forget $ENV{AEROHUD_HS} -c \x27spoon.AeroHUD:moveWorkspace(\\"$args\\")\x27 || $ENV{AEROHUD_AEROSPACE} move-workspace-to-monitor $args"} . $rest}e' "$TOML"
+      CHANGED=1
+      ok "Routed $count move-workspace-to-monitor key bindings through AeroHUD"
+    elif grep -q 'AeroHUD:moveWorkspace' "$TOML"; then
+      ok "Workspace move key bindings already use AeroHUD"
+    else
+      info "No simple move-workspace-to-monitor bindings found; see docs/CONFIGURATION.md to animate workspace moves"
     fi
   fi
 
