@@ -9,7 +9,7 @@ local obj = {}
 obj.__index = obj
 
 obj.name = "AeroHUD"
-obj.version = "0.3.0"
+obj.version = "0.3.1"
 obj.author = "Maverick Chow"
 obj.homepage = "https://github.com/Maverick-Chow/AeroHUD"
 obj.license = "MIT - https://opensource.org/licenses/MIT"

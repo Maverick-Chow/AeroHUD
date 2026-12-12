@@ -118,14 +118,15 @@ body {
   align-items: center;
   gap: 4px;
   padding: 7px 0 5px;
-  opacity: 0.55;
+  --tile-opacity: 0.55;
+  opacity: var(--tile-opacity);
   transition: opacity 200ms var(--ease-out);
 }
 
-.tile.active { opacity: 1; }
+.tile.active { --tile-opacity: 1; }
 
 /* The workspace on screen on another monitor gets a fainter ring. */
-.tile.visible { opacity: 0.8; }
+.tile.visible { --tile-opacity: 0.8; }
 
 .tile.visible::after {
   content: "";
@@ -230,15 +231,16 @@ body {
 
 /* The icon in flight during a window move, and the tile it lands on. */
 .flying {
-  position: fixed;
+  position: absolute;
   z-index: 10;
   pointer-events: none;
   filter: drop-shadow(0 4px 8px rgba(0, 0, 0, 0.35));
 }
 
-/* The workspace tile in flight to another monitor's group. */
+/* The workspace tile in flight to another monitor's group. Its card is solid;
+   its contents and ring are dimmed like those of the tile it came from. */
 .flying-tile {
-  position: fixed;
+  position: absolute;
   z-index: 10;
   opacity: 1;
   pointer-events: none;
@@ -246,6 +248,10 @@ body {
   background: var(--bg);
   box-shadow: inset 0 0 0 1px var(--border), 0 6px 16px rgba(0, 0, 0, 0.3);
 }
+
+.flying-tile > * { opacity: var(--tile-opacity); }
+
+.flying-tile.visible::after { opacity: calc(0.5 * var(--tile-opacity)); }
 
 .flying-tile.active {
   box-shadow: inset 0 0 0 1.5px var(--accent), 0 6px 16px rgba(0, 0, 0, 0.3);

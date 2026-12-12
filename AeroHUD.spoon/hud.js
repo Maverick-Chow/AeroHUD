@@ -14,7 +14,7 @@
   let flightTimer = null;
   let flights = [];      // the running move animations, if any
   let generation = 0;    // bumped by every show/move so stale callbacks do nothing
-  let lastActive = null; // where the highlight was, so the next one glides from there
+  let lastActive = null; // where the highlight was (see toCentre), so the next one glides from there
 
   // Tell init.lua something through the webview's message port.
   function post(message) {
@@ -71,22 +71,32 @@
     return { left, top };
   }
 
-  // Where el is on the page, ignoring transforms.
-  function pagePos(el) {
-    const p = offsetIn(el);
-    return { left: p.left + hud.offsetLeft, top: p.top + hud.offsetTop };
+  // A position in #hud made relative to its horizontal centre, and back, to
+  // carry it over a redraw. The HUD is centred, so its centre stays put on
+  // screen when it changes width, unlike its left edge.
+  function toCentre(p) {
+    return { left: p.left - hud.offsetWidth / 2, top: p.top };
+  }
+
+  function fromCentre(p) {
+    return p && { left: p.left + hud.offsetWidth / 2, top: p.top };
+  }
+
+  // Where the highlight is now, even mid-glide, relative to the HUD's centre.
+  function highlightAt(el) {
+    const style = getComputedStyle(el);
+    return toCentre({ left: parseFloat(style.left), top: parseFloat(style.top) });
   }
 
   // Draw a group per monitor where init.lua placed it, with its workspace tiles.
   // animateIcons: pop in the active tile's icons. landed: name of a tile to
   // bounce. glideFrom: name of the tile the highlight glides from, instead of
-  // where it last was. Returns the highlight element.
+  // where it last was (the focused tile itself: don't glide). Returns the
+  // highlight element.
   function renderTiles(data, animateIcons = true, landed = null, glideFrom = null) {
     // A highlight still gliding carries on from where it is now.
     const old = hud.querySelector(".tile-active");
-    const gliding = old && old.getAnimations().length > 0
-      ? { left: parseFloat(getComputedStyle(old).left), top: parseFloat(getComputedStyle(old).top) }
-      : null;
+    const gliding = old && old.getAnimations().length > 0 ? highlightAt(old) : null;
     hud.innerHTML = "";
     hud.style.width = data.width + "px";
     hud.style.height = data.height + "px";
@@ -141,14 +151,14 @@
     if (!activeTile) { active.style.display = "none"; return active; }
     const pos = offsetIn(activeTile);
     // Start from the previous position so the highlight glides.
-    const from = fromTile ? offsetIn(fromTile) : gliding ?? lastActive ?? pos;
+    const from = fromTile ? offsetIn(fromTile) : fromCentre(gliding ?? lastActive) ?? pos;
     active.style.height = activeTile.offsetHeight + "px";
     active.style.left = from.left + "px";
     active.style.top = from.top + "px";
     void active.offsetWidth; // commit the start position so the transition runs
     active.style.left = pos.left + "px";
     active.style.top = pos.top + "px";
-    lastActive = pos;
+    lastActive = toCentre(pos);
     return active;
   }
 
@@ -227,7 +237,9 @@
     return anim;
   }
 
-  // Fly a copy of the moved app's icon from its old tile to its new one.
+  // Fly a copy of the moved app's icon from its old tile to its new one. Like
+  // the tile copy in flyWorkspace, it lives in #hud so it scales and fades
+  // with the HUD.
   function fly(moved, data, done) {
     const from = tileFor(moved.from);
     const to = tileFor(moved.to);
@@ -235,19 +247,21 @@
     const icon = icons[moved.bundle];
     if (!from || !to || !icon || !data.showAppIcons) { done(); return; }
 
-    const start = (src || from.querySelector(".tile-icons")).getBoundingClientRect();
-    const end = to.querySelector(".tile-icons").getBoundingClientRect();
-    const size = src ? start.width : 24;
-    const x0 = start.left + start.width / 2 - size / 2;
-    const y0 = start.top + start.height / 2 - size / 2;
-    const dx = end.left + end.width / 2 - size / 2 - x0;
-    const dy = end.top + end.height / 2 - size / 2 - y0;
+    const startEl = src || from.querySelector(".tile-icons");
+    const endEl = to.querySelector(".tile-icons");
+    const start = offsetIn(startEl);
+    const end = offsetIn(endEl);
+    const size = src ? src.offsetWidth : 24;
+    const x0 = start.left + startEl.offsetWidth / 2 - size / 2;
+    const y0 = start.top + startEl.offsetHeight / 2 - size / 2;
+    const dx = end.left + endEl.offsetWidth / 2 - size / 2 - x0;
+    const dy = end.top + endEl.offsetHeight / 2 - size / 2 - y0;
 
     const clone = document.createElement("img");
     clone.className = "flying";
     clone.src = icon;
     Object.assign(clone.style, { left: x0 + "px", top: y0 + "px", width: size + "px", height: size + "px" });
-    document.body.appendChild(clone);
+    hud.appendChild(clone);
     if (src) src.style.visibility = "hidden";
 
     const anim = animate(clone, [
@@ -261,24 +275,29 @@
 
   // Move a workspace's tile to its new monitor's group: draw the new layout,
   // animate the groups and the other tiles from where they were (FLIP), and
-  // fly a copy of the tile across.
+  // fly a copy of the tile across. The copy lives in #hud so the HUD's colours
+  // and theme apply to it. The highlight moves along with its tile, and only
+  // glides if the focus changes.
   function flyWorkspace(name, after, done) {
     const from = tileFor(name);
     if (!from) { renderTiles(after, false, name); done(); return; }
 
     const groupsBefore = {};
     hud.querySelectorAll(".group").forEach(g => {
-      groupsBefore[g.dataset.monitor] = { ...pagePos(g), width: g.offsetWidth, height: g.offsetHeight };
+      groupsBefore[g.dataset.monitor] = { ...toCentre(offsetIn(g)), width: g.offsetWidth, height: g.offsetHeight };
     });
     const tilesBefore = {};
-    hud.querySelectorAll(".tile").forEach(t => { tilesBefore[t.dataset.name] = pagePos(t); });
-    const start = from.getBoundingClientRect();
+    hud.querySelectorAll(".tile").forEach(t => { tilesBefore[t.dataset.name] = toCentre(offsetIn(t)); });
+    const start = toCentre(offsetIn(from));
     const clone = from.cloneNode(true);
+    const focused = hud.querySelector(".tile.active");
+    const keepsFocus = !!focused && focused.dataset.name === after.workspace;
+    const highlightBefore = keepsFocus && highlightAt(hud.querySelector(".tile-active"));
 
-    const active = renderTiles(after, false);
+    const active = renderTiles(after, false, null, keepsFocus ? after.workspace : null);
     const to = tileFor(name);
     if (!to) { done(); return; }
-    const end = pagePos(to);
+    const end = toCentre(offsetIn(to));
 
     // Put each group back where it was, in the new HUD's coordinates, and note
     // how far every tile is from where it was drawn. Layout is linear in the
@@ -288,10 +307,8 @@
       const b = groupsBefore[g.dataset.monitor];
       if (!b) return;
       const now = { left: g.style.left, top: g.style.top, width: g.style.width, height: g.style.height };
-      const was = {
-        left: b.left - hud.offsetLeft + "px", top: b.top - hud.offsetTop + "px",
-        width: b.width + "px", height: b.height + "px",
-      };
+      const at = fromCentre(b);
+      const was = { left: at.left + "px", top: at.top + "px", width: b.width + "px", height: b.height + "px" };
       Object.assign(g.style, was);
       groups.push({ g, was, now });
     });
@@ -299,7 +316,7 @@
     hud.querySelectorAll(".tile").forEach(t => {
       const b = tilesBefore[t.dataset.name];
       if (t === to || !b) return;
-      const p = pagePos(t);
+      const p = toCentre(offsetIn(t));
       if (b.left !== p.left || b.top !== p.top) tiles.push({ t, dx: b.left - p.left, dy: b.top - p.top });
     });
     groups.forEach(({ g, now }) => Object.assign(g.style, now));
@@ -307,13 +324,23 @@
     groups.forEach(({ g, was, now }) => animate(g, [was, now]));
     tiles.forEach(({ t, dx, dy }) => animate(t, [{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "none" }]));
 
-    clone.classList.remove("visible", "landed");
-    clone.classList.add("flying-tile");
-    Object.assign(clone.style, { left: start.left + "px", top: start.top + "px" });
-    document.body.appendChild(clone);
-    to.style.visibility = "hidden";
     const carriesHighlight = to.classList.contains("active");
     if (carriesHighlight) active.style.visibility = "hidden";
+    else if (highlightBefore) {
+      // Same timing as its tile's group, so the two stay together all the way.
+      const was = fromCentre(highlightBefore);
+      animate(active, [
+        { left: was.left + "px", top: was.top + "px" },
+        { left: active.style.left, top: active.style.top },
+      ]);
+    }
+
+    clone.classList.remove("landed");
+    clone.classList.add("flying-tile");
+    const startAt = fromCentre(start);
+    Object.assign(clone.style, { left: startAt.left + "px", top: startAt.top + "px" });
+    hud.appendChild(clone);
+    to.style.visibility = "hidden";
 
     const dx = end.left - start.left;
     const dy = end.top - start.top;
@@ -346,12 +373,13 @@
 
   // Start a move animation: draw the old layout, then run animation(done)
   // once the HUD is up. done(land) runs land, unless a newer show/move took
-  // over, and lets the HUD fade out once the landing has played.
+  // over, and lets the HUD fade out once the landing has played. A HUD just
+  // coming up shows the highlight on its tile: the focus hasn't changed.
   function startMove(data, before, animation) {
     begin(data, fresh => {
       const gen = generation;
       busy++;
-      renderTiles(before, false);
+      renderTiles(before, false, null, fresh ? before.workspace : null);
       // Let the HUD finish springing in before anything takes off.
       flightTimer = setTimeout(() => {
         animation((land = () => {}) => {
